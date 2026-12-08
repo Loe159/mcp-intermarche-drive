@@ -41,3 +41,30 @@ test("browser rejects forbidden destinations before starting Chromium", async ()
   await assert.rejects(() => browser.fetch(ORIGIN, ORIGIN + "/api/account", { method: "POST" }), /refusée/);
   await browser.close();
 });
+
+test("private CDP pipe works with an inherited-fd test process", { skip: process.platform === "win32" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "itm-pipe-"));
+  const executable = join(root, "fake-chromium");
+  const source = [
+    "#!/usr/bin/env node",
+    "const fs = require('node:fs');",
+    "const flags = process.argv.slice(2);",
+    "if (!flags.includes('--remote-debugging-pipe') || flags.some(s=>s.includes('--remote-debugging-port'))) process.exit(1);",
+    "let buffer = '';",
+    "const input = fs.createReadStream(null, {fd: 3});",
+    "input.on('data', chunk => { buffer += chunk; let end; while((end=buffer.indexOf('\\0'))!==-1) {",
+    "const req = JSON.parse(buffer.slice(0,end)); buffer=buffer.slice(end+1); let result={};",
+    "if(req.method==='Target.getTargets') result={targetInfos:[{type:'page',url:'about:blank',targetId:'tab'}]};",
+    "else if(req.method==='Target.attachToTarget') result={sessionId:'session'};",
+    "else if(req.method==='Runtime.evaluate') result={result:{value:{connected:true,url:'https://www.intermarche.com/drive-catalogue'}}};",
+    "fs.writeSync(4,JSON.stringify({id:req.id,result})+'\\0'); }});",
+  ].join("\n");
+  writeFileSync(executable, source, { mode: 0o700 });
+  const browser = new ChromeSession({ chromePath: executable, profileDir: join(root, "profile"), timeoutMs: 2000 });
+  try {
+    assert.equal((await browser.status()).connected, true);
+  } finally {
+    await browser.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

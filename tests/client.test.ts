@@ -19,6 +19,8 @@ const baseConfig: IntermarcheConfig = {
 class FakeBrowser implements BrowserPort {
   calls: Array<{ url: string; method: string; body?: string; headers?: Record<string, string> }> = [];
   quantity = 1;
+  sessionId = "session-test";
+  rejectMutation = false;
   acceptSubstitution = true;
   tabUrl = "https://www.intermarche.com/drive-catalogue";
 
@@ -29,7 +31,7 @@ class FakeBrowser implements BrowserPort {
   async evaluate<T>(expression: string): Promise<T> {
     if (expression === "navigator.userAgent") return "Test Browser" as T;
     if (expression.includes("itm_device_id")) {
-      return { deviceFp: "device-test", sessionId: "session-test", rawSession: "session-test", rawDevice: "device-test" } as T;
+      return { deviceFp: "device-test", sessionId: this.sessionId, rawSession: this.sessionId, rawDevice: "device-test" } as T;
     }
     if (expression.includes("url:location.href")) {
       return {
@@ -72,6 +74,7 @@ class FakeBrowser implements BrowserPort {
     const payload = JSON.parse(options.body ?? "{}") as {
       events: Array<{ type: string; itemId?: string; quantity?: number; acceptSubstitution?: boolean }>;
     };
+    if (this.rejectMutation && payload.events.length) return { status: 429, ok: false, statusText: "Too Many Requests", text: () => "sensitive error", json: () => ({}) };
     for (const event of payload.events) {
       if (event.type === "QUANTITY" && event.itemId === "P1") this.quantity = event.quantity ?? 0;
       if (event.type === "PRODUCT_SUBSTITUTION" && event.itemId === "P1") {
@@ -242,4 +245,22 @@ test("status does not expose a URL containing secret parameters", async () => {
   const client = new IntermarcheClient(baseConfig, browser);
   const status = await client.browserStatus();
   assert.ok(!JSON.stringify(status).includes("secret"));
+});
+
+test("session change during approval invalidates the mutation", async () => {
+  const browser = new FakeBrowser();
+  const client = new IntermarcheClient(baseConfig, browser, async () => {
+    browser.sessionId = "different-session"; return true;
+  });
+  await assert.rejects(() => client.addToCart("P1", 1), /changé/);
+  assert.equal(browser.quantity, 1);
+});
+
+test("mutation requests are never retried, even when reads allow retries", async () => {
+  const browser = new FakeBrowser();
+  browser.rejectMutation = true;
+  const client = new IntermarcheClient({ ...baseConfig, maxRetries: 2 }, browser, async () => true);
+  await assert.rejects(() => client.addToCart("P1", 1), /Modification non confirmée/);
+  const writes = browser.calls.filter(call => JSON.parse(call.body ?? "{}").events?.length > 0);
+  assert.equal(writes.length, 1);
 });

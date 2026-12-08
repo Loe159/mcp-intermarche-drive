@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
+const writesEnabled = process.argv.includes("--writes");
 const child = spawn(process.execPath, ["dist/src/index.js"], {
   cwd: new URL("..", import.meta.url),
   stdio: ["pipe", "pipe", "pipe"],
-  env: { ...process.env, INTERMARCHE_ENABLE_WRITES: "false" },
+  env: { ...process.env, INTERMARCHE_ENABLE_WRITES: writesEnabled ? "true" : "false" },
 });
 const lines = createInterface({ input: child.stdout });
 let id = 0;
@@ -42,6 +43,7 @@ try {
     "browser_status",
     "search_product",
     "get_cart",
+    ...(writesEnabled ? ["add_to_cart", "update_quantity", "remove_from_cart", "set_substitution"] : []),
   ];
   for (const name of expected) {
     if (!names.includes(name)) throw new Error(`Missing MCP tool: ${name}`);
@@ -50,7 +52,8 @@ try {
   if (byName.search_product.annotations?.readOnlyHint !== true) {
     throw new Error("search_product must advertise readOnlyHint=true");
   }
-  if (names.length !== expected.length) throw new Error("Write tools must be hidden by default");
+  if (names.length !== expected.length) throw new Error("Unexpected tool registration");
+  if (writesEnabled && (byName.add_to_cart.annotations?.readOnlyHint !== false || byName.remove_from_cart.annotations?.destructiveHint !== true)) throw new Error("Incorrect write annotations");
   console.log(JSON.stringify({ ok: true, server: initialized.result.serverInfo, tools: names }, null, 2));
 } finally {
   child.kill("SIGTERM");
