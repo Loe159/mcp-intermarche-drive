@@ -88,6 +88,8 @@ export class IntermarcheClient implements GroceryClient {
   private userAgent?: string;
   private identifiers?: { deviceFp: string; sessionId: string; rawSession: string; rawDevice: string };
   private contextKey?: string;
+  private storageGuard?: BrowserContext["storageGuard"];
+  private persistedCartKey?: string;
   private readonly fallbackDevice = randomUUID();
   private readonly products = new Map<string, Product>();
 
@@ -261,6 +263,10 @@ export class IntermarcheClient implements GroceryClient {
     );
     const key = JSON.stringify([context.pdvRef, context.cartId, context.deliveryMode, context.authenticated,
       this.identifiers.sessionId, this.identifiers.deviceFp, this.identifiers.rawSession, this.identifiers.rawDevice]);
+    const persistedCartKey = context.storageGuard?.local["persist:cart"] ?? "";
+    if (this.persistedCartKey !== persistedCartKey) this.lastCartSnapshot = undefined;
+    this.persistedCartKey = persistedCartKey;
+    this.storageGuard = context.storageGuard;
     if (this.contextKey !== key) {
       this.lastCartSnapshot = undefined;
       this.trackingCodes.clear();
@@ -373,7 +379,8 @@ export class IntermarcheClient implements GroceryClient {
         if (attempt > 0) await delay(this.throttler.backoff(attempt));
         const response = await this.browser.fetch(ORIGIN, url, {
           method,
-          sessionGuard: { rawSession: this.identifiers!.rawSession, rawDevice: this.identifiers!.rawDevice },
+          sessionGuard: { rawSession: this.identifiers!.rawSession, rawDevice: this.identifiers!.rawDevice,
+            ...(retry ? {} : { storage: this.storageGuard }) },
           headers: {
             Accept: "application/json",
             "Content-Type": "application/json",

@@ -3,7 +3,7 @@ import { mkdirSync, chmodSync, lstatSync, realpathSync, readdirSync, writeFileSy
 import { platform } from "node:os";
 import { resolve, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import type { BrowserPort, FetchResponse } from "./types.js";
+import type { BrowserPort, FetchResponse, SessionGuard } from "./types.js";
 
 interface ChromeOptions {
   chromePath?: string;
@@ -90,7 +90,7 @@ export class ChromeSession implements BrowserPort {
   async fetch(
     baseUrl: string,
     url: string,
-    options: { method?: string; headers?: Record<string, string>; body?: string; sessionGuard?: { rawSession: string; rawDevice: string } } = {},
+    options: { method?: string; headers?: Record<string, string>; body?: string; sessionGuard?: SessionGuard } = {},
   ): Promise<FetchResponse> {
     if (baseUrl !== ORIGIN || !allowedApiUrl(url) || options.method !== "POST") {
       throw new Error("Destination API refusée.");
@@ -105,6 +105,7 @@ export class ChromeSession implements BrowserPort {
     const expression = "(async()=>{const a=" + JSON.stringify(args)
       + ";const pick=n=>document.cookie.split('; ').find(v=>v.startsWith(n+'='))?.slice(n.length+1)||'';"
       + "if(!a.guard||pick('itm_usid')!==a.guard.rawSession||pick('itm_device_id')!==a.guard.rawDevice)return {error:true};"
+      + "if(a.guard.storage&&(['local','session'].some(kind=>Object.entries(a.guard.storage[kind]).some(([key,value])=>((kind==='local'?localStorage:sessionStorage).getItem(key)??'')!==value))))return {error:true};"
       + "const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),a.timeoutMs);"
       + "try{a.init.signal=controller.signal;const r=await fetch(a.url,a.init);"
       + "const reader=r.body?.getReader();const decoder=new TextDecoder();let size=0,body='';"

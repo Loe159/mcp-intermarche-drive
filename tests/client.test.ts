@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import type { IntermarcheConfig } from "../src/config.js";
 import { IntermarcheClient } from "../src/intermarche/client.js";
-import type { BrowserPort, FetchResponse } from "../src/types.js";
+import type { BrowserPort, FetchResponse, SessionGuard } from "../src/types.js";
 
 const baseConfig: IntermarcheConfig = {
   chromeProfileDir: "/tmp/test",
@@ -17,7 +17,7 @@ const baseConfig: IntermarcheConfig = {
 };
 
 class FakeBrowser implements BrowserPort {
-  calls: Array<{ url: string; method: string; body?: string; headers?: Record<string, string> }> = [];
+  calls: Array<{ url: string; method: string; body?: string; headers?: Record<string, string>; sessionGuard?: SessionGuard }> = [];
   quantity = 1;
   sessionId = "session-test";
   rejectMutation = false;
@@ -51,10 +51,10 @@ class FakeBrowser implements BrowserPort {
   async fetch(
     _base: string,
     url: string,
-    options: { method?: string; headers?: Record<string, string>; body?: string } = {},
+    options: { method?: string; headers?: Record<string, string>; body?: string; sessionGuard?: SessionGuard } = {},
   ): Promise<FetchResponse> {
     const method = options.method ?? "GET";
-    this.calls.push({ url, method, body: options.body, headers: options.headers });
+    this.calls.push({ url, method, body: options.body, headers: options.headers, sessionGuard: options.sessionGuard });
     if (url.includes("byKeywordAndCategory")) {
       return response({
         produits: [
@@ -263,4 +263,13 @@ test("mutation requests are never retried, even when reads allow retries", async
   await assert.rejects(() => client.addToCart("P1", 1), /Modification non confirmée/);
   const writes = browser.calls.filter(call => JSON.parse(call.body ?? "{}").events?.length > 0);
   assert.equal(writes.length, 1);
+});
+
+test("approved write carries a browser-side cookie and storage guard", async () => {
+  const browser = new FakeBrowser();
+  const client = new IntermarcheClient(baseConfig, browser, async () => true);
+  await client.addToCart("P1", 1);
+  const write = browser.calls.at(-1)!;
+  assert.equal(write.sessionGuard?.rawSession, "session-test");
+  assert.equal(write.sessionGuard?.storage?.session["itm-cart-id"], "cart-1");
 });

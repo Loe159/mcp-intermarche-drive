@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { allowedApiUrl, prepareProfile, ChromeSession, ORIGIN } from "../src/browser.js";
@@ -19,7 +19,7 @@ test("only fixed HTTPS API destinations are accepted", () => {
 });
 
 test("profile is dedicated, private, and not a symlink", { skip: process.platform === "win32" }, () => {
-  const root = mkdtempSync(join(tmpdir(), "itm-security-"));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "itm-security-"));
   try {
     const personal = join(root, "personal");
     mkdirSync(personal);
@@ -43,7 +43,7 @@ test("browser rejects forbidden destinations before starting Chromium", async ()
 });
 
 test("private CDP pipe works with an inherited-fd test process", { skip: process.platform === "win32" }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "itm-pipe-"));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "itm-pipe-"));
   const executable = join(root, "fake-chromium");
   const source = [
     "#!/usr/bin/env node",

@@ -24,7 +24,7 @@ export async function readBrowserContext(
   overrides: ContextOverrides,
 ): Promise<BrowserContext> {
   const snapshot = await browser.evaluate<StorageSnapshot>(SNAPSHOT_EXPRESSION);
-  return extractContext(snapshot, overrides);
+  return { ...extractContext(snapshot, overrides), storageGuard: { local: snapshot.local, session: snapshot.session } };
 }
 
 export function extractContext(

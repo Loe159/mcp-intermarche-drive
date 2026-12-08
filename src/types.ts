@@ -26,6 +26,17 @@ export interface Cart {
   deliveryMode: string;
 }
 
+export interface StorageGuard {
+  session: Record<string, string>;
+  local: Record<string, string>;
+}
+
+export interface SessionGuard {
+  rawSession: string;
+  rawDevice: string;
+  storage?: StorageGuard;
+}
+
 export interface BrowserContext {
   url: string;
   title: string;
@@ -36,6 +47,7 @@ export interface BrowserContext {
   authenticated?: boolean;
   /** Redux-persist basket state; cart data only, never auth/cookies. */
   persistedCart?: unknown;
+  storageGuard?: StorageGuard;
 }
 
 export interface FetchResponse {
@@ -50,7 +62,7 @@ export interface BrowserPort {
   fetch(
     baseUrl: string,
     url: string,
-    options?: { method?: string; headers?: Record<string, string>; body?: string; sessionGuard?: { rawSession: string; rawDevice: string } },
+    options?: { method?: string; headers?: Record<string, string>; body?: string; sessionGuard?: SessionGuard },
   ): Promise<FetchResponse>;
   evaluate<T>(expression: string): Promise<T>;
   status(): Promise<{ connected: boolean; url?: string; title?: string }>;
