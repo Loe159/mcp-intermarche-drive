@@ -31,7 +31,7 @@ test("explicit pdv override wins and catalog falls back", () => {
   );
   assert.equal(context.pdvRef, "99999");
   assert.equal(context.catalogId, "641");
-  assert.equal(context.deliveryMode, "DRIVE");
+  assert.equal(context.deliveryMode, "UNKNOWN");
 });
 
 test("extracts current site Redux-persist store and anonymous cart id", () => {

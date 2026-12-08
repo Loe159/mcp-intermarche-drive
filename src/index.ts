@@ -18,28 +18,27 @@ export async function main(): Promise<void> {
   const browser = new ChromeSession({
     chromePath: config.chromePath,
     profileDir: config.chromeProfileDir,
-    port: config.chromePort,
-    headless: config.headless,
-    autoLaunch: config.autoLaunch,
     timeoutMs: config.cdpTimeoutMs,
   });
   const client = new IntermarcheClient(config, browser);
-  const server = createServer(client, packageJson.version);
+  const server = createServer(client, packageJson.version, config.writesEnabled === true);
   const shutdown = async () => {
     await client.close();
     process.exit(0);
   };
+  process.once("exit", () => browser.terminate());
+  process.stdin.once("end", () => void shutdown());
   process.once("SIGINT", () => void shutdown());
   process.once("SIGTERM", () => void shutdown());
   await server.connect(new StdioServerTransport());
   console.error(
-    `mcp-intermarche-drive ${packageJson.version} ready (CDP :${config.chromePort}; one visible tab; no checkout tool)`,
+    `mcp-intermarche-drive ${packageJson.version} ready (private CDP pipe; one visible tab; no checkout tool)`,
   );
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((error) => {
-    console.error("Fatal:", error);
+    console.error("Fatal: configuration or MCP initialization failed.");
     process.exit(1);
   });
 }

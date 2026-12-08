@@ -1,3 +1,5 @@
+> Historical upstream document: the fork no longer uses TCP CDP, external browser attachment or unconfirmed cart writes. See [SECURITY.md](../SECURITY.md) and [README.md](../README.md) for the current security model.
+
 # Design review: from Leclerc Drive to Intermarché
 
 This project started from a review of [`skunkobi/mcp-leclerc-drive`](https://github.com/skunkobi/mcp-leclerc-drive), currently at v0.3.0 in commit `ac341d7`. It keeps the parts that fit Intermarché and drops the parts that do not.

@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { PublicError } from "./errors.js";
 
 import type { GroceryClient } from "./intermarche/client.js";
 import type { Cart, Product } from "./types.js";
@@ -25,7 +26,7 @@ const IDEMPOTENT_WRITE_ANNOTATIONS = {
   openWorldHint: true,
 } as const;
 
-export function createServer(client: GroceryClient, version = "0.1.0"): McpServer {
+export function createServer(client: GroceryClient, version = "0.1.0", writesEnabled = false): McpServer {
   const server = new McpServer({ name: "mcp-intermarche-drive", version });
 
   server.registerTool(
@@ -45,14 +46,14 @@ export function createServer(client: GroceryClient, version = "0.1.0"): McpServe
       description:
         "Recherche dans le catalogue du magasin Intermarché actuellement sélectionné. Retourne les identifiants stables à passer aux outils panier.",
       inputSchema: {
-        query: z.string().min(1).describe("Termes de recherche, ex. 'thon au naturel 80g'"),
-        page: z.number().int().min(0).default(0).describe("Page, à partir de 0"),
+        query: z.string().min(1).max(256).describe("Termes de recherche, ex. 'thon au naturel 80g'"),
+        page: z.number().int().min(0).max(1000).default(0).describe("Page, à partir de 0"),
         page_size: z.number().int().min(1).max(50).default(20).describe("Nombre de résultats (1 à 50)"),
       },
       annotations: READ_ONLY_ANNOTATIONS,
     },
     async ({ query, page, page_size }) =>
-      run(async () => ({ query, page, products: await client.searchProducts(query, { page, pageSize: page_size }) })),
+      run(async () => ({ query, page, products: (await client.searchProducts(query, { page, pageSize: page_size })).map(publicProduct) })),
   );
 
   server.registerTool(
@@ -62,8 +63,10 @@ export function createServer(client: GroceryClient, version = "0.1.0"): McpServe
       inputSchema: {},
       annotations: READ_ONLY_ANNOTATIONS,
     },
-    async () => run(() => client.getCart()),
+    async () => run(async () => publicCart(await client.getCart())),
   );
+
+  if (!writesEnabled) return server;
 
   server.registerTool(
     "add_to_cart",
@@ -71,7 +74,7 @@ export function createServer(client: GroceryClient, version = "0.1.0"): McpServe
       description:
         "Ajoute une quantité au produit. Les substitutions sont REFUSÉES par défaut; ne les accepte que sur demande explicite de l'utilisateur.",
       inputSchema: {
-        product_id: z.string().min(1).describe("Identifiant retourné par search_product"),
+        product_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).describe("Identifiant retourné par search_product"),
         quantity: z.number().int().min(1).max(99).default(1).describe("Quantité à ajouter"),
         accept_substitution: z
           .boolean()
@@ -81,7 +84,7 @@ export function createServer(client: GroceryClient, version = "0.1.0"): McpServe
       annotations: ADDITIVE_WRITE_ANNOTATIONS,
     },
     async ({ product_id, quantity, accept_substitution }) =>
-      run(() => client.addToCart(product_id, quantity, accept_substitution)),
+      run(async () => publicCart(await client.addToCart(product_id, quantity, accept_substitution))),
   );
 
   server.registerTool(
@@ -89,22 +92,22 @@ export function createServer(client: GroceryClient, version = "0.1.0"): McpServe
     {
       description: "Fixe la quantité absolue d'un produit du panier. Une quantité de 0 le retire.",
       inputSchema: {
-        product_id: z.string().min(1).describe("Identifiant produit"),
+        product_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).describe("Identifiant produit"),
         quantity: z.number().int().min(0).max(99).describe("Nouvelle quantité absolue"),
       },
       annotations: IDEMPOTENT_WRITE_ANNOTATIONS,
     },
-    async ({ product_id, quantity }) => run(() => client.setQuantity(product_id, quantity)),
+    async ({ product_id, quantity }) => run(async () => publicCart(await client.setQuantity(product_id, quantity))),
   );
 
   server.registerTool(
     "remove_from_cart",
     {
       description: "Retire complètement un produit du panier.",
-      inputSchema: { product_id: z.string().min(1).describe("Identifiant produit") },
+      inputSchema: { product_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).describe("Identifiant produit") },
       annotations: IDEMPOTENT_WRITE_ANNOTATIONS,
     },
-    async ({ product_id }) => run(() => client.removeFromCart(product_id)),
+    async ({ product_id }) => run(async () => publicCart(await client.removeFromCart(product_id))),
   );
 
   server.registerTool(
@@ -113,12 +116,12 @@ export function createServer(client: GroceryClient, version = "0.1.0"): McpServe
       description:
         "Active ou désactive explicitement les substitutions pour une ligne déjà présente dans le panier.",
       inputSchema: {
-        product_id: z.string().min(1).describe("Identifiant produit déjà dans le panier"),
+        product_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).describe("Identifiant produit déjà dans le panier"),
         accept: z.boolean().describe("true pour accepter, false pour refuser"),
       },
       annotations: IDEMPOTENT_WRITE_ANNOTATIONS,
     },
-    async ({ product_id, accept }) => run(() => client.setSubstitution(product_id, accept)),
+    async ({ product_id, accept }) => run(async () => publicCart(await client.setSubstitution(product_id, accept))),
   );
 
   return server;
@@ -127,16 +130,22 @@ export function createServer(client: GroceryClient, version = "0.1.0"): McpServe
 async function run(operation: () => Promise<unknown>) {
   try {
     const value = await operation();
-    return {
-      content: [{ type: "text" as const, text: JSON.stringify(value, jsonReplacer, 2) }],
-    };
+    const text = JSON.stringify(value, jsonReplacer, 2);
+    if (!text || text.length > 262144) throw new PublicError("Résultat trop volumineux.");
+    return { content: [{ type: "text" as const, text }] };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = error instanceof PublicError ? error.message : "Erreur interne. Vérifie le navigateur ou redémarre le MCP.";
     return {
       content: [{ type: "text" as const, text: JSON.stringify({ error: message }, null, 2) }],
       isError: true,
     };
   }
+}
+
+function publicProduct({ imageUrl: _imageUrl, ...product }: Product) { return product; }
+
+function publicCart({ id: _id, ...cart }: Cart) {
+  return { ...cart, items: cart.items.map((item) => ({ ...item, product: publicProduct(item.product) })) };
 }
 
 function jsonReplacer(_key: string, value: unknown): unknown {

@@ -4,11 +4,9 @@ import { join } from "node:path";
 export interface IntermarcheConfig {
   chromePath?: string;
   chromeProfileDir: string;
-  chromePort: number;
-  headless: boolean;
-  autoLaunch: boolean;
   catalogId: string;
   pdvRef?: string;
+  writesEnabled?: boolean;
   minIntervalMs: number;
   jitterMs: number;
   maxRetries: number;
@@ -16,15 +14,14 @@ export interface IntermarcheConfig {
   cdpTimeoutMs: number;
 }
 
-function intEnv(name: string, fallback: number): number {
-  const value = Number(process.env[name]);
-  return Number.isFinite(value) && value >= 0 ? value : fallback;
-}
-
-function boolEnv(name: string, fallback: boolean): boolean {
-  const raw = process.env[name]?.trim().toLowerCase();
-  if (!raw) return fallback;
-  return ["1", "true", "yes", "on"].includes(raw);
+function intEnv(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!raw.trim() || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error("Configuration numérique invalide : " + name);
+  }
+  return value;
 }
 
 function defaultChromePath(): string | undefined {
@@ -34,20 +31,22 @@ function defaultChromePath(): string | undefined {
 }
 
 export function loadConfig(): IntermarcheConfig {
+  if (process.env.INTERMARCHE_CHROME_PORT !== undefined ||
+      /^(false|0|no|off)$/i.test(process.env.INTERMARCHE_AUTO_LAUNCH ?? "") ||
+      /^(true|1|yes|on)$/i.test(process.env.INTERMARCHE_HEADLESS ?? "")) {
+    throw new Error("CDP réseau, navigateur externe et mode headless ne sont plus supportés.");
+  }
   return {
     chromePath: process.env.INTERMARCHE_CHROME_PATH?.trim() || defaultChromePath(),
-    chromeProfileDir:
-      process.env.INTERMARCHE_CHROME_PROFILE_DIR?.trim() ||
-      join(homedir(), ".mcp-intermarche-drive", "chrome"),
-    chromePort: intEnv("INTERMARCHE_CHROME_PORT", 9222),
-    headless: boolEnv("INTERMARCHE_HEADLESS", false),
-    autoLaunch: boolEnv("INTERMARCHE_AUTO_LAUNCH", true),
+    chromeProfileDir: process.env.INTERMARCHE_CHROME_PROFILE_DIR?.trim() ||
+      join(homedir(), ".mcp-intermarche-drive", "chrome-secure"),
     catalogId: process.env.INTERMARCHE_CATALOG_ID?.trim() || "641",
     pdvRef: process.env.INTERMARCHE_PDV_REF?.trim() || undefined,
-    minIntervalMs: intEnv("INTERMARCHE_MIN_INTERVAL_MS", 1100),
-    jitterMs: intEnv("INTERMARCHE_JITTER_MS", 500),
-    maxRetries: intEnv("INTERMARCHE_MAX_RETRIES", 2),
-    backoffBaseMs: intEnv("INTERMARCHE_BACKOFF_BASE_MS", 1800),
-    cdpTimeoutMs: intEnv("INTERMARCHE_CDP_TIMEOUT_MS", 30_000),
+    writesEnabled: process.env.INTERMARCHE_ENABLE_WRITES === "true",
+    minIntervalMs: intEnv("INTERMARCHE_MIN_INTERVAL_MS", 1100, 1000, 60000),
+    jitterMs: intEnv("INTERMARCHE_JITTER_MS", 500, 0, 5000),
+    maxRetries: intEnv("INTERMARCHE_MAX_RETRIES", 2, 0, 2),
+    backoffBaseMs: intEnv("INTERMARCHE_BACKOFF_BASE_MS", 1800, 1000, 60000),
+    cdpTimeoutMs: intEnv("INTERMARCHE_CDP_TIMEOUT_MS", 30000, 5000, 120000),
   };
 }

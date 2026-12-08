@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "start": "node dist/src/index.js",
-    "smoke": "node scripts/smoke-test.mjs",
+    "smoke": "node scripts/smoke-test.mjs && node scripts/smoke-test.mjs --writes",
     "smoke:live": "node scripts/live-smoke.mjs"
   },
   "keywords": ["mcp", "model-context-protocol", "intermarche", "drive", "grocery", "courses"],
@@ -27,8 +27,9 @@
     "typescript": "5.9.3"
   },
   "overrides": {
-    "@hono/node-server": "2.1.5",
+    "@hono/node-server": "2.1.11",
     "body-parser": "2.4.0",
-    "fast-uri": "3.1.9"
+    "fast-uri": "3.1.9",
+    "cross-spawn": "7.1.2"
   }
 }

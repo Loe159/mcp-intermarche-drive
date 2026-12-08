@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { localApproval, type Approver } from "../approval.js";
+import { PublicError } from "../errors.js";
 
 import type { IntermarcheConfig } from "../config.js";
 import { delay, Throttler } from "../throttle.js";
@@ -12,7 +14,9 @@ import {
 
 const ORIGIN = "https://www.intermarche.com";
 const CAPTCHA_HOST = "captcha-delivery.com";
-const RETRYABLE = new Set([403, 429]);
+const RETRYABLE = new Set([429]);
+const validProductId = (id: string) => /^[A-Za-z0-9_-]{1,128}$/.test(id);
+const safeLabel = (label: string) => label.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ').slice(0, 160);
 
 /**
  * True when the tab is actually on a DataDome challenge page (captcha-delivery.com
@@ -56,8 +60,6 @@ export interface SearchOptions {
 
 export interface BrowserStatus {
   connected: boolean;
-  url?: string;
-  title?: string;
   pdvRef?: string;
   catalogId?: string;
   deliveryMode?: string;
@@ -81,13 +83,20 @@ export class IntermarcheClient implements GroceryClient {
   private readonly throttler: Throttler;
   private readonly trackingCodes = new Map<string, string>();
   private cartMutationTail: Promise<void> = Promise.resolve();
+  private queued = 0;
   private lastCartSnapshot?: ApiCartSnapshot;
   private userAgent?: string;
-  private identifiers?: { deviceFp: string; sessionId: string };
+  private identifiers?: { deviceFp: string; sessionId: string; rawSession: string; rawDevice: string };
+  private contextKey?: string;
+  private storageGuard?: BrowserContext["storageGuard"];
+  private persistedCartKey?: string;
+  private readonly fallbackDevice = randomUUID();
+  private readonly products = new Map<string, Product>();
 
   constructor(
     private readonly config: IntermarcheConfig,
     private readonly browser: BrowserPort,
+    private readonly approve: Approver = localApproval,
   ) {
     this.throttler = new Throttler(config);
   }
@@ -97,35 +106,32 @@ export class IntermarcheClient implements GroceryClient {
     if (!status.connected) {
       return {
         connected: false,
-        actionRequired: `Démarre Chromium avec CDP sur le port ${this.config.chromePort}, puis ouvre Intermarché.`,
+        actionRequired: "Redémarre le MCP et son profil Chromium dédié.",
       };
     }
     try {
+      if (isCaptchaPage(status.url ?? "")) return { connected: true, actionRequired: "Résous le challenge DataDome dans l'unique onglet Chromium." };
+      if (!this.isTrustedOrigin(status.url)) return { connected: true, actionRequired: "Ouvre https://www.intermarche.com dans l'onglet dédié." };
       const context = await this.context();
-      const captcha = isCaptchaPage(context.url);
       return {
         connected: true,
-        url: context.url,
-        title: context.title,
-        pdvRef: context.pdvRef,
-        catalogId: context.catalogId,
-        deliveryMode: context.deliveryMode,
+        pdvRef: /^\d{3,12}$/.test(context.pdvRef ?? "") ? context.pdvRef : undefined,
+        catalogId: /^\d{1,12}$/.test(context.catalogId ?? "") ? context.catalogId : undefined,
+        deliveryMode: context.deliveryMode === "DRIVE" ? "DRIVE" : "UNKNOWN",
         cartReady: Boolean(context.cartId),
         authenticated: context.authenticated,
-        actionRequired: captcha
-          ? "Résous le challenge DataDome dans l'unique onglet Chromium."
-          : context.pdvRef
-            ? undefined
-            : "Sélectionne ton magasin et le mode Drive dans l'unique onglet Intermarché.",
+        actionRequired: context.pdvRef && context.deliveryMode === "DRIVE"
+          ? undefined : "Sélectionne ton magasin et le mode Drive dans l'unique onglet Intermarché.",
       };
     } catch (error) {
-      return { connected: true, url: status.url, title: status.title, actionRequired: errorMessage(error) };
+      return { connected: true, actionRequired: "Impossible de lire le contexte Intermarché." };
     }
   }
 
   async searchProducts(query: string, options: SearchOptions = {}): Promise<Product[]> {
     const trimmed = query.trim();
-    if (!trimmed) throw new Error("La recherche ne peut pas être vide.");
+    if (!trimmed || trimmed.length > 256) throw new PublicError("Recherche invalide.");
+    return this.enqueueCartMutation(async () => {
     const context = await this.requireStoreContext();
     const page = Math.max(0, Math.trunc(options.page ?? 0));
     const pageSize = Math.min(50, Math.max(1, Math.trunc(options.pageSize ?? 20)));
@@ -140,29 +146,36 @@ export class IntermarcheClient implements GroceryClient {
     });
     const products = normalizeSearchResponse(raw);
     cacheTrackingCodes(raw, this.trackingCodes);
+    if (this.trackingCodes.size > 500) this.trackingCodes.clear();
+    if (this.products.size + products.length > 500) this.products.clear();
+    for (const product of products) this.products.set(product.id, product);
     return products;
+    });
   }
 
   async getCart(): Promise<Cart> {
-    return (await this.readCart()).cart;
+    return this.enqueueCartMutation(async () => (await this.readCart()).cart);
   }
 
   async addToCart(productId: string, quantity: number, acceptSubstitution = false): Promise<Cart> {
-    if (!productId.trim()) throw new Error("product_id est requis.");
+    this.requireWrites();
+    if (!validProductId(productId)) throw new PublicError("Identifiant produit invalide.");
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
-      throw new Error("quantity doit être un entier entre 1 et 99.");
+      throw new PublicError("quantity doit être un entier entre 1 et 99.");
     }
     return this.enqueueCartMutation(async () => {
       const state = await this.readCart();
       const current = state.cart.items.find((item) => item.product.id === productId)?.quantity ?? 0;
+      if (current + quantity > 99) throw new PublicError("Quantité totale maximale : 99.");
       return this.synchronizeQuantity(state, productId, current + quantity, acceptSubstitution);
     });
   }
 
   async setQuantity(productId: string, quantity: number): Promise<Cart> {
-    if (!productId.trim()) throw new Error("product_id est requis.");
+    this.requireWrites();
+    if (!validProductId(productId)) throw new PublicError("Identifiant produit invalide.");
     if (!Number.isInteger(quantity) || quantity < 0 || quantity > 99) {
-      throw new Error("quantity doit être un entier entre 0 et 99.");
+      throw new PublicError("quantity doit être un entier entre 0 et 99.");
     }
     return this.enqueueCartMutation(async () => {
       const state = await this.readCart();
@@ -171,7 +184,8 @@ export class IntermarcheClient implements GroceryClient {
   }
 
   async removeFromCart(productId: string): Promise<Cart> {
-    if (!productId.trim()) throw new Error("product_id est requis.");
+    this.requireWrites();
+    if (!validProductId(productId)) throw new PublicError("Identifiant produit invalide.");
     return this.enqueueCartMutation(async () => {
       const state = await this.readCart();
       return this.synchronizeQuantity(state, productId, 0);
@@ -179,11 +193,12 @@ export class IntermarcheClient implements GroceryClient {
   }
 
   async setSubstitution(productId: string, accept: boolean): Promise<Cart> {
-    if (!productId.trim()) throw new Error("product_id est requis.");
+    this.requireWrites();
+    if (!validProductId(productId)) throw new PublicError("Identifiant produit invalide.");
     return this.enqueueCartMutation(async () => {
       const state = await this.readCart();
       const item = state.cart.items.find((candidate) => candidate.product.id === productId);
-      if (!item) throw new Error(`Le produit ${productId} n'est pas dans le panier.`);
+      if (!item) throw new PublicError("Le produit n'est pas dans le panier.");
       const now = new Date().toISOString();
       return this.synchronizeEvents(state, [
         {
@@ -202,7 +217,9 @@ export class IntermarcheClient implements GroceryClient {
   }
 
   private enqueueCartMutation<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.cartMutationTail.then(operation);
+    if (this.queued >= 16) return Promise.reject(new PublicError("Trop de requêtes en attente."));
+    this.queued++;
+    const result = this.cartMutationTail.then(operation).finally(() => { this.queued--; });
     this.cartMutationTail = result.then(
       () => undefined,
       () => undefined,
@@ -212,20 +229,49 @@ export class IntermarcheClient implements GroceryClient {
 
   private async context(): Promise<BrowserContext> {
     return readBrowserContext(this.browser, {
-      pdvRef: this.config.pdvRef,
       catalogId: this.config.catalogId,
     });
   }
 
+  private isTrustedOrigin(url?: string): boolean {
+    try { return new URL(url ?? "").origin === ORIGIN; } catch { return false; }
+  }
+
+  private requireWrites(): void {
+    if (this.config.writesEnabled !== true) throw new PublicError("Modifications désactivées.");
+  }
+
   private async requireStoreContext(): Promise<BrowserContext> {
+    const status = await this.browser.status();
+    if (isCaptchaPage(status.url ?? "")) throw new PublicError("Challenge DataDome détecté. Résous-le manuellement.");
+    if (!status.connected || !this.isTrustedOrigin(status.url)) throw new PublicError("Onglet Intermarché non autorisé.");
     const context = await this.context();
-    if (isCaptchaPage(context.url)) {
-      throw new Error("Challenge DataDome détecté. Résous-le manuellement dans l'unique onglet Chromium, puis réessaie.");
+    if (!this.isTrustedOrigin(context.url)) throw new PublicError("Origine Intermarché requise.");
+    if (!context.pdvRef || !/^\d{3,12}$/.test(context.pdvRef) || context.deliveryMode !== "DRIVE") {
+      throw new PublicError("Sélectionne un magasin et le retrait Drive sur Intermarché.");
     }
-    if (!context.pdvRef) {
-      throw new Error(
-        "Aucun magasin actif. Sélectionne ton magasin et le retrait Drive sur Intermarché, ou définis INTERMARCHE_PDV_REF.",
-      );
+    if (this.config.pdvRef && this.config.pdvRef !== context.pdvRef) {
+      throw new PublicError("Le magasin configuré ne correspond pas au navigateur.");
+    }
+    this.userAgent = await this.browser.evaluate<string>("navigator.userAgent");
+    this.identifiers = await this.browser.evaluate<{ deviceFp: string; sessionId: string; rawSession: string; rawDevice: string }>(
+      "(()=>{const pick=name=>document.cookie.split('; ').find(v=>v.startsWith(name+'='))?.slice(name.length+1)||'';"
+      + "const rawDevice=pick('itm_device_id'),rawSession=pick('itm_usid');let deviceFp='';"
+      + "try{deviceFp=String(JSON.parse(decodeURIComponent(rawDevice))?.id||'')}catch{};"
+      + "if(!deviceFp)deviceFp=" + JSON.stringify(this.fallbackDevice) + ";"
+      + "return {deviceFp,sessionId:decodeURIComponent(rawSession)||deviceFp,rawSession,rawDevice}})()"
+    );
+    const key = JSON.stringify([context.pdvRef, context.cartId, context.deliveryMode, context.authenticated,
+      this.identifiers.sessionId, this.identifiers.deviceFp, this.identifiers.rawSession, this.identifiers.rawDevice]);
+    const persistedCartKey = context.storageGuard?.local["persist:cart"] ?? "";
+    if (this.persistedCartKey !== persistedCartKey) this.lastCartSnapshot = undefined;
+    this.persistedCartKey = persistedCartKey;
+    this.storageGuard = context.storageGuard;
+    if (this.contextKey !== key) {
+      this.lastCartSnapshot = undefined;
+      this.trackingCodes.clear();
+      this.products.clear();
+      this.contextKey = key;
     }
     return context;
   }
@@ -268,10 +314,38 @@ export class IntermarcheClient implements GroceryClient {
   }
 
   private async synchronizeEvents(state: CartState, events: CartEvent[]): Promise<Cart> {
+    this.requireWrites();
+    const key = this.contextKey;
+    const productId = events[0]?.itemId ?? "";
+    const item = state.cart.items.find((line) => line.product.id === productId);
+    const product = item?.product ?? this.products.get(productId);
+    if (!product) throw new PublicError("Recherche d'abord le produit dans le catalogue actif.");
+    const quantity = events.find((event) => event.type === "QUANTITY")?.quantity;
+    const substitution = events.find((event) => event.type === "PRODUCT_SUBSTITUTION")?.acceptSubstitution;
+    const details = [
+      "Magasin : " + state.cart.pdvRef,
+      "Produit : " + safeLabel(product.label) + " (ID " + productId + ")",
+      "Quantité actuelle : " + (item?.quantity ?? 0),
+      ...(quantity === undefined ? [] : ["Nouvelle quantité : " + quantity]),
+      ...(substitution === undefined ? [] : ["Substitution : " + (substitution ? "autorisée" : "refusée")]),
+      ...(product.price === undefined ? [] : ["Prix unitaire indicatif : " + product.price.toFixed(2) + " EUR"]),
+      "Vérifie cette modification. Aucune commande ne sera passée.",
+    ].join("\n");
+    if (!await this.approve(details)) throw new PublicError("Modification refusée ou confirmation locale indisponible.");
+    const fresh = await this.readCart();
+    if (key !== this.contextKey || JSON.stringify(fresh.cart) !== JSON.stringify(state.cart)) {
+      throw new PublicError("Le panier ou la session a changé. Nouvelle confirmation nécessaire.");
+    }
     const context = await this.requireStoreContext();
-    const raw = await this.cartRequest(context, state.cart.id || context.cartId, events);
-    this.lastCartSnapshot = snapshotFromResponse(raw);
-    return normalizeCartResponse(raw, context, state.cart.id).cart;
+    if (key !== this.contextKey) throw new PublicError("La session a changé. Nouvelle confirmation nécessaire.");
+    try {
+      const raw = await this.cartRequest(context, fresh.cart.id || context.cartId, events.map(event => ({ ...event, dateTime: new Date().toISOString() })));
+      this.lastCartSnapshot = snapshotFromResponse(raw);
+      return normalizeCartResponse(raw, context, fresh.cart.id).cart;
+    } catch {
+      this.lastCartSnapshot = undefined;
+      throw new PublicError("Modification non confirmée par le site. Vérifie le panier avant de réessayer.");
+    }
   }
 
   private cartRequest(
@@ -289,7 +363,7 @@ export class IntermarcheClient implements GroceryClient {
       events,
       lastSynchronizedCart:
         this.lastCartSnapshot ?? { carts: [], synchronizeDateTime: new Date().toISOString() },
-    });
+    }, events.length === 0);
   }
 
   private async request(
@@ -297,24 +371,16 @@ export class IntermarcheClient implements GroceryClient {
     method: "POST",
     url: string,
     body: unknown,
+    retry = true,
   ): Promise<unknown> {
-    this.userAgent ??= await this.browser.evaluate<string>("navigator.userAgent");
-    this.identifiers ??= await this.browser.evaluate<{ deviceFp: string; sessionId: string }>(
-      `(()=>{
-        const pick=name=>document.cookie.split('; ').find(v=>v.startsWith(name+'='))?.slice(name.length+1);
-        const rawDevice=pick('itm_device_id');
-        let deviceFp='';
-        try{const parsed=JSON.parse(decodeURIComponent(rawDevice||''));deviceFp=String(parsed?.id||'')}catch{}
-        if(!deviceFp)deviceFp=crypto.randomUUID();
-        return {deviceFp,sessionId:decodeURIComponent(pick('itm_usid')||'')||deviceFp};
-      })()`,
-    );
     return this.throttler.run(async () => {
       let lastStatus = 0;
-      for (let attempt = 0; attempt <= this.throttler.maxRetries; attempt++) {
+      for (let attempt = 0; attempt <= (retry ? this.throttler.maxRetries : 0); attempt++) {
         if (attempt > 0) await delay(this.throttler.backoff(attempt));
         const response = await this.browser.fetch(ORIGIN, url, {
           method,
+          sessionGuard: { rawSession: this.identifiers!.rawSession, rawDevice: this.identifiers!.rawDevice,
+            ...(retry ? {} : { storage: this.storageGuard }) },
           headers: {
             Accept: "application/json",
             "Content-Type": "application/json",
@@ -339,17 +405,16 @@ export class IntermarcheClient implements GroceryClient {
           },
           body: body === undefined ? undefined : JSON.stringify(body),
         });
-        if (RETRYABLE.has(response.status)) {
+        if (retry && RETRYABLE.has(response.status)) {
           lastStatus = response.status;
           continue;
         }
         if (!response.ok) {
-          const detail = response.text().slice(0, 400);
-          throw new Error(`Intermarché HTTP ${response.status} ${response.statusText}: ${detail}`);
+          throw new PublicError("Intermarché HTTP " + response.status + ". Vérifie le navigateur.");
         }
         return response.json();
       }
-      throw new Error(
+      throw new PublicError(
         `Intermarché bloque temporairement les requêtes (HTTP ${lastStatus}). ` +
           "Vérifie l'unique onglet Chromium, résous DataDome si demandé, puis attends avant de réessayer.",
       );
@@ -467,6 +532,3 @@ function numeric(value: unknown): number | undefined {
   return undefined;
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

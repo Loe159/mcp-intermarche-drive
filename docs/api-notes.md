@@ -1,3 +1,5 @@
+> Historical upstream document: the fork no longer uses TCP CDP, external browser attachment or unconfirmed cart writes. See [SECURITY.md](../SECURITY.md) and [README.md](../README.md) for the current security model.
+
 # Intermarché web adapter notes
 
 These notes describe the private web contract currently implemented under `src/intermarche/`. They are maintenance documentation, not a public API specification.
