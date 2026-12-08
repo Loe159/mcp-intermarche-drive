@@ -31,7 +31,7 @@ export function extractContext(
   snapshot: StorageSnapshot,
   overrides: ContextOverrides,
 ): BrowserContext {
-  const storage = { ...snapshot.local, ...snapshot.session };
+  const storage = { ...snapshot.local, ...Object.fromEntries(Object.entries(snapshot.session).filter(([, value]) => value.trim())) };
   const parsed = Object.entries(storage).map(([key, value]) => [key, parseStorage(value)] as const);
   const persistedCart = decodeReduxPersist(storage["persist:cart"]);
   const cartId =
@@ -40,7 +40,7 @@ export function extractContext(
   const deliveryMode =
     firstString(storage, ["itm-delivery-mode", "deliveryMode", "delivery-mode"]) ||
     findByKey(parsed, /delivery.?mode/i) ||
-    "DRIVE";
+    "UNKNOWN";
   const pdvRef =
     overrides.pdvRef ||
     findByKey(parsed, /^(pdvRef|pdvReference|pointDeVenteRef|storeRef|store_id_itm)$/i) ||

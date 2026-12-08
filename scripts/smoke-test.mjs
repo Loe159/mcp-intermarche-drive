@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 const child = spawn(process.execPath, ["dist/src/index.js"], {
   cwd: new URL("..", import.meta.url),
   stdio: ["pipe", "pipe", "pipe"],
-  env: { ...process.env, INTERMARCHE_AUTO_LAUNCH: "false" },
+  env: { ...process.env, INTERMARCHE_ENABLE_WRITES: "false" },
 });
 const lines = createInterface({ input: child.stdout });
 let id = 0;
@@ -42,10 +42,6 @@ try {
     "browser_status",
     "search_product",
     "get_cart",
-    "add_to_cart",
-    "update_quantity",
-    "remove_from_cart",
-    "set_substitution",
   ];
   for (const name of expected) {
     if (!names.includes(name)) throw new Error(`Missing MCP tool: ${name}`);
@@ -54,12 +50,7 @@ try {
   if (byName.search_product.annotations?.readOnlyHint !== true) {
     throw new Error("search_product must advertise readOnlyHint=true");
   }
-  if (byName.add_to_cart.annotations?.destructiveHint !== false) {
-    throw new Error("add_to_cart must advertise destructiveHint=false");
-  }
-  if (byName.remove_from_cart.annotations?.destructiveHint !== true) {
-    throw new Error("remove_from_cart must advertise destructiveHint=true");
-  }
+  if (names.length !== expected.length) throw new Error("Write tools must be hidden by default");
   console.log(JSON.stringify({ ok: true, server: initialized.result.serverInfo, tools: names }, null, 2));
 } finally {
   child.kill("SIGTERM");

@@ -50,7 +50,7 @@ export interface BrowserPort {
   fetch(
     baseUrl: string,
     url: string,
-    options?: { method?: string; headers?: Record<string, string>; body?: string },
+    options?: { method?: string; headers?: Record<string, string>; body?: string; sessionGuard?: { rawSession: string; rawDevice: string } },
   ): Promise<FetchResponse>;
   evaluate<T>(expression: string): Promise<T>;
   status(): Promise<{ connected: boolean; url?: string; title?: string }>;

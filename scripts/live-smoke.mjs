@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 const child = spawn(process.execPath, ["dist/src/index.js"], {
   cwd: new URL("..", import.meta.url),
   stdio: ["pipe", "pipe", "pipe"],
-  env: { ...process.env, INTERMARCHE_AUTO_LAUNCH: "false" },
+  env: { ...process.env, INTERMARCHE_ENABLE_WRITES: "false" },
 });
 const lines = createInterface({ input: child.stdout });
 let id = 0;
@@ -55,7 +55,7 @@ try {
   if (!Array.isArray(cart.items)) throw new Error("Live cart response has no items array");
   console.log(
     JSON.stringify(
-      { ok: true, status, productCount: search.products.length, sample: search.products[0], cart },
+      { ok: true, productCount: search.products.length, cartItemCount: cart.items.length },
       null,
       2,
     ),

@@ -7,9 +7,7 @@ import type { BrowserPort, FetchResponse } from "../src/types.js";
 
 const baseConfig: IntermarcheConfig = {
   chromeProfileDir: "/tmp/test",
-  chromePort: 9222,
-  headless: false,
-  autoLaunch: false,
+  writesEnabled: true,
   catalogId: "641",
   minIntervalMs: 0,
   jitterMs: 0,
@@ -31,7 +29,7 @@ class FakeBrowser implements BrowserPort {
   async evaluate<T>(expression: string): Promise<T> {
     if (expression === "navigator.userAgent") return "Test Browser" as T;
     if (expression.includes("itm_device_id")) {
-      return { deviceFp: "device-test", sessionId: "session-test" } as T;
+      return { deviceFp: "device-test", sessionId: "session-test", rawSession: "session-test", rawDevice: "device-test" } as T;
     }
     if (expression.includes("url:location.href")) {
       return {
@@ -112,7 +110,7 @@ class FakeBrowser implements BrowserPort {
 
 test("search sends the current v4 product request with browser identifiers", async () => {
   const browser = new FakeBrowser();
-  const client = new IntermarcheClient(baseConfig, browser);
+  const client = new IntermarcheClient(baseConfig, browser, async () => true);
   const products = await client.searchProducts("orangina", { pageSize: 3 });
   assert.equal(products[0].id, "P1");
   assert.match(browser.calls[0].url, /\/produits\/v4\/pdvs\/10686\/products\/byKeywordAndCategory$/);
@@ -131,7 +129,7 @@ test("search sends the current v4 product request with browser identifiers", asy
 
 test("add sends absolute quantity and explicit substitution events", async () => {
   const browser = new FakeBrowser();
-  const client = new IntermarcheClient(baseConfig, browser);
+  const client = new IntermarcheClient(baseConfig, browser, async () => true);
   const cart = await client.addToCart("P1", 2, false);
   assert.equal(cart.quantityTotal, 3);
   const write = browser.calls.at(-1);
@@ -146,7 +144,7 @@ test("add sends absolute quantity and explicit substitution events", async () =>
 
 test("concurrent cart mutations serialize the full read-modify-write cycle", async () => {
   const browser = new FakeBrowser();
-  const client = new IntermarcheClient(baseConfig, browser);
+  const client = new IntermarcheClient(baseConfig, browser, async () => true);
   const [first, second] = await Promise.all([
     client.addToCart("P1", 2, false),
     client.addToCart("P1", 2, false),
@@ -159,7 +157,7 @@ test("concurrent cart mutations serialize the full read-modify-write cycle", asy
 test("browserStatus flags a real DataDome challenge page", async () => {
   const browser = new FakeBrowser();
   browser.tabUrl = "https://geo.captcha-delivery.com/captcha/?initialCid=cid&hash=abc";
-  const client = new IntermarcheClient(baseConfig, browser);
+  const client = new IntermarcheClient(baseConfig, browser, async () => true);
   const status = await client.browserStatus();
   assert.equal(
     status.actionRequired,
@@ -175,7 +173,7 @@ test("browserStatus does not flag lookalike hosts or query-string mentions", asy
   ]) {
     const browser = new FakeBrowser();
     browser.tabUrl = tabUrl;
-    const client = new IntermarcheClient(baseConfig, browser);
+    const client = new IntermarcheClient(baseConfig, browser, async () => true);
     const status = await client.browserStatus();
     assert.notEqual(
       status.actionRequired,
@@ -185,7 +183,7 @@ test("browserStatus does not flag lookalike hosts or query-string mentions", asy
   }
 });
 
-test("searchProducts throws on a real DataDome challenge but runs on lookalike hosts", async () => {
+test("searchProducts rejects both real challenges and lookalike hosts", async () => {
   const challenge = new FakeBrowser();
   challenge.tabUrl = "https://geo.captcha-delivery.com/captcha/?initialCid=cid";
   const challengeClient = new IntermarcheClient(baseConfig, challenge);
@@ -199,11 +197,49 @@ test("searchProducts throws on a real DataDome challenge but runs on lookalike h
   const lookalike = new FakeBrowser();
   lookalike.tabUrl = "https://captcha-delivery.com.evil.example/";
   const lookalikeClient = new IntermarcheClient(baseConfig, lookalike);
-  const products = await lookalikeClient.searchProducts("orangina");
-  assert.equal(products[0].id, "P1");
+  await assert.rejects(() => lookalikeClient.searchProducts("orangina"), /non autorisé/);
+  assert.equal(lookalike.calls.length, 0);
 });
 
 function response(body: unknown): FetchResponse {
   const text = JSON.stringify(body);
   return { status: 200, ok: true, statusText: "OK", text: () => text, json: () => body };
 }
+
+test("writes disabled by default even if caller bypasses MCP registration", async () => {
+  const browser = new FakeBrowser();
+  const client = new IntermarcheClient({ ...baseConfig, writesEnabled: false }, browser, async () => true);
+  await assert.rejects(() => client.addToCart("P1", 1), /désactivées/);
+  assert.equal(browser.calls.length, 0);
+});
+
+test("declined approval never submits mutation events", async () => {
+  const browser = new FakeBrowser();
+  const client = new IntermarcheClient(baseConfig, browser, async () => false);
+  await assert.rejects(() => client.addToCart("P1", 1), /refusée/);
+  assert.equal(browser.quantity, 1);
+  assert.ok(browser.calls.every(call => JSON.parse(call.body ?? "{}").events?.length === 0));
+});
+
+test("changed cart after approval aborts write", async () => {
+  const browser = new FakeBrowser();
+  const client = new IntermarcheClient(baseConfig, browser, async () => { browser.quantity = 2; return true; });
+  await assert.rejects(() => client.addToCart("P1", 1), /changé/);
+  assert.equal(browser.quantity, 2);
+});
+
+test("accumulated quantity cannot exceed limit", async () => {
+  const browser = new FakeBrowser();
+  browser.quantity = 98;
+  const client = new IntermarcheClient(baseConfig, browser, async () => true);
+  await assert.rejects(() => client.addToCart("P1", 2), /99/);
+  assert.equal(browser.quantity, 98);
+});
+
+test("status does not expose a URL containing secret parameters", async () => {
+  const browser = new FakeBrowser();
+  browser.tabUrl += "?secret=example";
+  const client = new IntermarcheClient(baseConfig, browser);
+  const status = await client.browserStatus();
+  assert.ok(!JSON.stringify(status).includes("secret"));
+});
